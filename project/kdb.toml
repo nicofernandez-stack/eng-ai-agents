@@ -1,0 +1,11 @@
+base_url = "https://openrouter.ai/api/v1"
+model = "google/gemma-4-31b-it"
+context = 32768
+api_key_env = "OPENROUTER_API_KEY"
+reasoning_effort = "none"
+
+[lake]
+catalog = "lake/catalog.ducklake"
+data_path = "lake/data/"
+team = "nico-f"
+iri_base = "https://data.aegean.ai/vla/nico-f/"
