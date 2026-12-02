@@ -43,6 +43,10 @@ def main(argv: list[str] | None = None) -> int:
     h.add_argument("--paper", help="only answers that cite this paper, by arXiv id")
     sub.add_parser("fix-titles", help="give every library paper in the lake its listed title")
     sub.add_parser("merge-variants", help='fold models such as "OpenVLA fine-tuned" into the model they name')
+    f = sub.add_parser("findings", help="draft the findings report: what changed since a snapshot, and why")
+    f.add_argument("snapshot", type=int, help="the lake snapshot before the ingest, such as Submission 1's")
+    f.add_argument("--paper", default="LIBERO-Plus (arXiv 2510.13626)")
+    f.add_argument("--out", type=Path, default=Path("findings.md"))
     sub.add_parser("find-contested", help="write a contested row wherever papers report different numbers for "
                                           "one model under the same conditions")
     args = p.parse_args(argv)
@@ -61,6 +65,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"exported to {export(KL.lake_config(toml), root, args.out)}")
         elif args.cmd == "ingest":
             return _ingest(toml, root, args)
+        elif args.cmd == "findings":
+            from .findings import draft
+            text = draft(KL.lake_config(toml), root, args.snapshot, args.paper)
+            args.out.write_text(text, encoding="utf-8")
+            print(f"wrote {args.out} ({len(text.split())} words); edit it into your report")
         elif args.cmd == "find-contested":
             ctx = KL.open_context(toml, root)
             try:

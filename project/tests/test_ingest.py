@@ -290,7 +290,7 @@ def test_a_simpler_result_takes_the_robot_its_page_names():
     cell = Cell(17, "23.4", [0, 0, 1, 1])
     row = ingest._result_row(r, cell, terms, "Table 3: SIMPLER results on the WidowX robot (Bridge).")
     assert row["cols"]["embodiment"] == "i:widowx"
-    both = ingest._result_row(r, cell, terms, "SIMPLER on the WidowX and the Google Robot.")
+    both = ingest._result_row(r, cell, terms, "Table 4: SIMPLER on the WidowX and the Google Robot.")
     assert both == "no robot term"  # the page names both: no guessing
 
 
@@ -645,3 +645,80 @@ def test_numbers_under_a_perturbation_do_not_contest_clean_ones(project):
     UpsertObjects().submit(ctx, p, UpsertObjects().dry_run(ctx, p))
     assert ingest.find_contested(ctx) == ([], [])  # 20.0 under camera shifts is not a rival of the clean 53.7
     assert V.validate(ctx.root, lake=ctx.lake).findings == []
+
+
+def test_findings_lists_what_the_later_paper_changed_and_what_it_disputes(project):
+    from kdbagent.findings import draft
+
+    ctx, pdf = project
+    ingest.ingest(ctx, pdf, ingest.make_agent(scripted(facts(pdf))[0]), context=32768)
+    before = ctx.lake.snapshot()
+    later = second_paper(ctx, [("OpenVLA", "84.7", "50.0")])
+    with pdfplumber.open(later) as doc:
+        _, cells = render_page(doc.pages[0], 1)
+    v = {c.text: k.split(":")[1] for k, c in cells.items()}
+    out = {"results": [{"page": 1, "benchmark": "LIBERO", "model": "OpenVLA", "cell": v["50.0"], "value": "50.0",
+                        "suite": "LIBERO-Long"}]}
+    ingest.ingest(ctx, later, ingest.make_agent(scripted(out)[0]), context=32768)
+    ctx.lake.close()
+    text = draft(KL.lake_config(ctx.root.parent / "kdb.toml"), ctx.root, before, "LIBERO-Plus")
+    assert "# Findings: ingest of LIBERO-Plus" in text
+    assert "no row changed outside a logged action" in text
+    assert "**OpenVLA**: p. 1: 1 on LIBERO-Long; unperturbed 50 (p1-v2)" in text
+    assert "53.7 in arXiv 2502.19645 (p. 1), disputed by 50.0 in arXiv 2510.13626 (p. 1)" in text
+    assert "| results | 1 | 0 | 0 |" in text and "| contested | 1 | 0 | 0 |" in text
+
+
+def test_a_benchmark_named_as_the_presented_model_makes_no_model_row(project):
+    ctx, pdf = project
+    out = facts(pdf)
+    out["presented_models"] = ["LIBERO"]  # a benchmark paper: "Ours" has no model to name
+    done = ingest.ingest(ctx, pdf, ingest.make_agent(scripted(out)[0]), context=32768)
+    assert ctx.lake.con.execute("SELECT count(*) FROM models WHERE title = 'LIBERO'").fetchone()[0] == 0
+    assert any("94.5" in d or "no model" in d for d in done.dropped) or \
+        ctx.lake.con.execute("SELECT count(*) FROM results WHERE value = 94.5").fetchone()[0] == 0
+    assert done.checked.errors == []
+
+
+def test_a_value_in_a_total_column_or_avg_row_is_sent_back_and_never_written(project):
+    ctx, pdf = project
+    later = second_paper(ctx, [("OpenVLA", "84.7", "50.0")])
+    # add a Total column and an Avg row to the later paper's table
+    page = FPDF(unit="pt", format="letter")
+    page.set_font("Helvetica", size=9)
+    page.add_page()
+    page.text(54, 80, "Table 2: LIBERO results, rerun by us.")
+    for n, row in enumerate([("Method", "Spatial", "Total"), ("OpenVLA", "84.7", "60.7"), ("Avg", "70.0", "55.0")]):
+        for x, v in zip((54, 140, 200), row):
+            page.text(x, 100 + 14 * n, v)
+    page.output(str(later))
+    with pdfplumber.open(later) as doc:
+        _, cells = render_page(doc.pages[0], 1)
+    v = {c.text: k.split(":")[1] for k, c in cells.items()}
+    base = {"page": 1, "benchmark": "LIBERO", "model": "OpenVLA", "suite": "LIBERO-Spatial"}
+    out = {"results": [{**base, "cell": v["60.7"], "value": "60.7"}, {**base, "cell": v["70.0"], "value": "70.0"},
+                       {**base, "cell": v["84.7"], "value": "84.7"}]}
+    model, seen = scripted(out)
+    done = ingest.ingest(ctx, later, ingest.make_agent(model), context=32768)
+    assert any("in the Total column" in str(s) for s in seen) and any("in the Avg row" in str(s) for s in seen)
+    values = {r[0] for r in ctx.lake.con.execute("SELECT value FROM results WHERE iri LIKE '%2510.13626%'").fetchall()}
+    assert values == {84.7}
+    assert done.checked.errors == []
+
+
+def test_numbers_off_a_figure_or_above_100_are_not_results():
+    from kdbagent.layout import Cell
+    from kdbagent.terms import Term, Terms
+
+    terms = Terms({t.key: t for t in [
+        Term("robotics/benchmarks/libero", "i:libero", "LIBERO"),
+        Term("robotics/benchmarks/libero-spatial", "i:sp", "LIBERO-Spatial", ["Spatial"], ["robotics/benchmarks/libero"]),
+        Term("robotics/tasks/manipulation", "i:m", "Robot manipulation"),
+        Term("robotics/embodiments/franka-panda", "i:f", "Franka Emika Panda"),
+    ]})
+    r = ingest.Result(model="OpenVLA", page=4, cell="v1", value="97.1", benchmark="LIBERO", suite="Spatial")
+    chart = ingest._result_row(r, Cell(4, "97.1", [0, 0, 1, 1]), terms, "Figure 1: LIBERO Spatial robustness.")
+    assert "no table" in chart
+    count = ingest._result_row(r.model_copy(update={"value": "376"}), Cell(4, "376", [0, 0, 1, 1]), terms,
+                               "Table 7: LIBERO Spatial tasks.")
+    assert "between 0 and 100" in count

@@ -20,6 +20,7 @@ from dataclasses import dataclass
 NUMBER = re.compile(r"^[(\[]?[-+−]?\d{1,4}(?:[.,]\d+)?%?(?:±\d+(?:\.\d+)?)?[)\]*†‡]*$")
 LINE_TOLERANCE = 2.5
 PLUS_MINUS = ("±", "+-", "+/-")
+ARROWS = ("↓", "↑", "Δ", "∆", "▲", "▼")
 
 
 @dataclass
@@ -75,9 +76,16 @@ def _render(line: list[dict], page_no: int, cells: dict[str, Cell], height: floa
             parts.append("|")
         text = w["text"]
         # The number after a ± is an error bar, not a result. pdfplumber may join the ± to either number.
-        after_pm = i > 0 and line[i - 1]["text"].endswith(PLUS_MINUS)
+        prev = line[i - 1]["text"] if i else ""
+        after_pm = prev.endswith(PLUS_MINUS)
+        # A number after an arrow or a delta is a drop or a gain against another number, not a result.
+        after_arrow = prev.endswith(ARROWS) or text.startswith(ARROWS)
+        # A short whole number joined to the word before it is part of a name, such as the 0 of "π 0".
+        in_name = (i > 0 and not _wide(line[i - 1], w) and re.fullmatch(r"\d{1,2}", text) is not None
+                   and not NUMBER.match(prev) and not prev.endswith(PLUS_MINUS + ARROWS))
         core = re.split(r"±|\+/-|\+-(?=\d)", text)[0] if not text.startswith(PLUS_MINUS) else text
-        if tag and core and NUMBER.match(core) and not after_pm and not text.startswith(PLUS_MINUS):
+        if tag and core and NUMBER.match(core) and not after_pm and not after_arrow and not in_name \
+                and not text.startswith(PLUS_MINUS):
             vid = f"v{len(cells) + 1}"
             cells[f"{page_no}:{vid}"] = Cell(page_no, core, [round(w["x0"], 2), round(height - w["bottom"], 2),
                                                              round(w["x1"], 2), round(height - w["top"], 2)])

@@ -165,8 +165,14 @@ Return:
   Skip them, even when that means skipping a whole table. One entry per number: the model
   of that row, the cell id and page, and the benchmark, suite, task, robot and perturbation as terms from the lists
   below. If the row says Ours or our method, use the name of the model this paper presents. Use setting to say what
-  tells the row apart from other rows of the same model, such as 'wrist camera and proprioception'. Skip averages,
-  ranks, numbers of parameters and anything that is not a result. If a sentence on these pages says how many
+  tells the row apart from other rows of the same model, such as 'wrist camera and proprioception'. Skip averages
+  (rows or columns named Avg, Average, Mean or Total), ranks, numbers of parameters, numbers in figures (axis ticks,
+  bar labels, heatmaps) and anything that is not a result. Drops and gains (after ↓, ↑ or Δ) have no id: skip them.
+  A table may give a model's name on a line of its own, followed by one row per suite: those rows are that model's.
+  A table may continue from the end of the previous page, shown before the pages for context. A column of results
+  under a perturbation (Camera, Robot, Language, Light, Background, Noise, Layout) names that perturbation term; an
+  'Original' or unperturbed column has no perturbation. A table of two perturbations at once (pairwise) has no single
+  perturbation term: skip it. If a sentence on these pages says how many
   trials or episodes each number is averaged over, give trials, trials_quote (copied word for word) and trials_page.
   A LIBERO number always needs its suite: libero-spatial, libero-object, libero-goal, libero-long (also called
   LIBERO-10) or libero-90. The column or row header names it. For CALVIN and SIMPLER, the suite is the benchmark.
@@ -271,6 +277,8 @@ def _problems(deps: ChunkDeps, out: ChunkFacts) -> list[str]:
                 row = _result_row(r, cell, deps.terms, squashed(r.page))
                 if isinstance(row, str):
                     problems.append(f"result {r.model} {r.cell} on page {r.page}: {row}")
+                elif (why := position_problem(doc.pages[r.page - 1], cell, r, deps.terms)):
+                    problems.append(f"result {r.model} {r.cell} on page {r.page}: {why}")
             if r.trials_quote:
                 check(r.trials_page or r.page, r.trials_quote, f"trials of {r.model}")
     if deps.terms is not None:
@@ -422,9 +430,17 @@ def read_paper(ctx: Context, paper: Paper, agent: Agent, context: int, pages_per
         read.results += out.results
         read.cells.update(cells)
 
-    def read_chunk(chunk) -> None:
+    texts = {n: t for n, t, _ in pages}
+
+    def read_chunk(chunk, note: str = "") -> None:
         cells = {k: v for _, _, c in chunk for k, v in c.items()}
         text = "\n".join(f"=== page {n} ===\n{t}" for n, t, _ in chunk)
+        if note:
+            text = f"{note}\n{text}"
+        before = chunk[0][0] - 1
+        if before in texts:  # a table can run on from the page before: show its end, which cannot be cited
+            tail = "\n".join(re.sub(r"\[v\d+\]", "", texts[before]).splitlines()[-15:])
+            text = f"=== end of page {before}, for context only: cite nothing from it ===\n{tail}\n{text}"
         prompt = _context_note(terms, known, read.presented) + "\n\n" + text
         guard.check(INSTRUCTIONS + prompt, context)
         nums = [n for n, _, _ in chunk]
@@ -436,7 +452,7 @@ def read_paper(ctx: Context, paper: Paper, agent: Agent, context: int, pages_per
             print(f"  pages {nums[0]}-{nums[-1]}: the answer ran too long; reading them one at a time",
                   file=sys.stderr)
             for one in chunk:
-                read_chunk([one])
+                read_chunk([one], note)
             return
         if out is not None:
             take(out, cells)
@@ -451,6 +467,18 @@ def read_paper(ctx: Context, paper: Paper, agent: Agent, context: int, pages_per
                 raise
             print("  writing what was read so far; ingest the paper again later to read the rest", file=sys.stderr)
             break
+    # A page with a large table that gave no result gets a second, single-page reading that says so.
+    found = {r.page for r in read.results}
+    for n, text, cells in pages:
+        if n not in found and len(cells) >= 20 and TABLE_CAPTION.search(text):
+            print(f"  page {n} has a table but gave no results; reading it again", file=sys.stderr)
+            note = (f"Page {n} has a table of numbers. If it reports results (success rates of models on a "
+                    "benchmark), return one result for every number in it. If it does not, return no results.")
+            try:
+                read_chunk([(n, text, cells)], note)
+            except DailyLimit as e:
+                print(f"  stopped: {e}", file=sys.stderr)
+                break
     if pages and not answered:
         raise NothingRead(f"the model answered for none of the {len(pages)} pages of {paper.pdf.name}; nothing was written")
     return read
@@ -766,8 +794,8 @@ def write_rows(ctx: Context, paper: Paper, read: Read) -> tuple[list[str], list[
             name = clean_name(name)
             if normalize_name(name) in SELF_NAMES or not name:
                 name = presented[0] if presented else ""
-            if not name:
-                return None
+            if not name or any(terms.find(kind, name) for kind in ("benchmarks", "embodiments")):
+                return None  # a benchmark or a robot is a term, never a model
             return reg.find(name, "models") or reg.add("models", name)
 
         # Models and datasets.
@@ -834,6 +862,8 @@ def write_rows(ctx: Context, paper: Paper, read: Read) -> tuple[list[str], list[
                 dropped.append(f"result {r.model} {r.cell} p{r.page}: the model meant {r.value}, the id holds {cell.text}")
                 continue
             row = _result_row(r, cell, terms, page_texts(cell.page) if cell else None)
+            if not isinstance(row, str) and (why := position_problem(doc.pages[cell.page - 1], cell, r, terms)):
+                row = why
             if isinstance(row, str):
                 dropped.append(f"result {r.model} {r.cell} p{r.page}: {row}")
                 continue
@@ -964,9 +994,57 @@ def _overlaps(a: list[float], b: list[float], slack: float = 1.5) -> bool:
     return not (a[2] < b[0] - slack or b[2] < a[0] - slack or a[3] < b[1] - slack or b[3] < a[1] - slack)
 
 
+TABLE_CAPTION = re.compile(r"\bTable\s*(\d+|[IVX]+\b)|\bTABLE\s*(\d+|[IVX]+\b)")
+AVERAGE_WORDS = {"total", "avg", "avg.", "average", "mean", "overall", "all"}
+_NUMERIC = re.compile(r"^[(\[]?[-+−↓↑]?\d")
+
+
+def cell_position(page, cell: Cell) -> tuple[str, str]:
+    """The column header printed above a table value and the row label at the start of its line, read from the
+    page itself, so the code can check what the model says about the value."""
+    header, label, _ = cell_words(page, cell)
+    return header, label
+
+
+def cell_words(page, cell: Cell) -> tuple[str, str, list[str]]:
+    """The header, the row label, and every word of the cell's column above it and of its row before it."""
+    words = page.extract_words()
+    x0, top, x1, bottom = cell.bbox[0], page.height - cell.bbox[3], cell.bbox[2], page.height - cell.bbox[1]
+    above = [w for w in words if w["bottom"] <= top + 1 and w["x0"] < x1 + 2 and w["x1"] > x0 - 2
+             and not _NUMERIC.match(w["text"]) and top - w["bottom"] < 400]
+    header = max(above, key=lambda w: w["bottom"])["text"] if above else ""
+    middle = (top + bottom) / 2
+    line = sorted((w for w in words if abs((w["top"] + w["bottom"]) / 2 - middle) < 3), key=lambda w: w["x0"])
+    label = line[0]["text"] if line and line[0]["x1"] < x0 else ""
+    near = [w["text"] for w in above] + [w["text"] for w in line if w["x1"] < x0]
+    return header, label, near
+
+
+def position_problem(page, cell: Cell, r: "Result", terms: Terms) -> str | None:
+    """Why the value's column or row says the model misread it: an average, or another perturbation."""
+    header, label, near = cell_words(page, cell)
+    for word, where in ((header, "column"), (label, "row")):
+        if word.strip(":").lower() in AVERAGE_WORDS:
+            return f"{cell.text} is in the {word} {where}, an average over other numbers: skip it"
+    suite = terms.find("benchmarks", r.suite) if not _empty(r.suite) else None
+    if suite is not None and suite.broader and suite.slug != "libero-plus":  # a suite of a benchmark
+        names = {_squash(n) for n in (suite.label, *suite.alt_labels) if _squash(n)}
+        if not any(n in _squash(w) for w in near for n in names):
+            return (f"{cell.text} is not in a row or column named {suite.label}: a number for all suites, or for "
+                    "the benchmark as a whole, has no suite; for LIBERO-Plus, give suite LIBERO-Plus")
+    column = terms.find("perturbations", header) if header else None
+    given = None if _empty(r.perturbation) else terms.find("perturbations", r.perturbation)
+    if column is not None and (given is None or given.key != column.key):
+        return f"{cell.text} is in the {header} column: its perturbation is {column.slug}"
+    if header.lower() in ("original", "clean", "unperturbed") and given is not None:
+        return f"{cell.text} is in the {header} column: it has no perturbation"
+    return None
+
+
 def _empty(value: str | None) -> bool:
     """A field the model left empty, including the words it writes for nothing."""
-    return value is None or value.strip().lower() in ("", "null", "none", "n/a", "na", "-", "unknown")
+    return value is None or value.strip().lower() in ("", "null", "none", "n/a", "na", "-", "unknown", "original",
+                                                      "clean", "unperturbed", "no perturbation", "baseline")
 
 
 # How a dataset was collected, read from its own quote and description when the model names no term.
@@ -1018,6 +1096,10 @@ def _result_row(r: Result, cell: Cell | None, terms: Terms, page_text: str | Non
         return "no such number"
     if number(cell.text) is None:
         return f"{cell.text!r} is not a number"
+    metric = (r.metric or "").lower()
+    if ("%" in metric or "rate" in metric) and not 0 <= number(cell.text) <= 100:
+        return f"{cell.text} cannot be a {r.metric}: a rate is between 0 and 100, so this number is a count or another " \
+               "quantity; skip it"
     bench = terms.find("benchmarks", r.benchmark)
     if bench is None:
         return f"benchmark {r.benchmark!r} is not a term"
@@ -1031,8 +1113,12 @@ def _result_row(r: Result, cell: Cell | None, terms: Terms, page_text: str | Non
     if suite.key not in (root.key, family.key) and family.key not in terms.ancestors(suite.key):
         return f"suite {r.suite!r} is not part of {root.label}"
     if root.slug == "libero" and suite.key == root.key:
-        return "a LIBERO number needs its suite"
+        return ("a LIBERO number needs its suite, named in its row or column; a number over all suites is an "
+                "average: skip it (for the LIBERO-Plus benchmark, the suite is LIBERO-Plus)")
     if page_text is not None:
+        if not TABLE_CAPTION.search(page_text):
+            return (f"page {cell.page} has no table, only figures or text: a number read off a chart or a sentence is "
+                    "not a table result; skip it")
         if not _named_on(root, page_text):
             return (f"page {cell.page} never names {root.label}, so this number is not a {root.label} result; "
                     "skip results that are not from a named benchmark, such as real-robot experiments")
