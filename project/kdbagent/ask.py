@@ -14,17 +14,23 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import re
 import sys
 import threading
 import time
+from dataclasses import replace
 
+from kdb_tools import guard
 from kdb_tools.actions import Context
 from kdb_tools.tools import KdbTools, ToolInputError
 from kdb_tools.validate import normalize_name
 from pydantic import BaseModel, Field, field_validator
+from pydantic_core import to_json
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.exceptions import ModelAPIError
+from pydantic_ai.messages import (ModelRequest, ModelResponse, RetryPromptPart, TextPart,
+                                  ToolCallPart, ToolReturnPart, UserPromptPart)
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.models.wrapper import WrapperModel
 
@@ -182,6 +188,82 @@ WRITES = re.compile(r"\b(insert|update|delete|drop|create|alter|attach|detach|co
                     r"import|call|set|checkpoint|vacuum)\b", re.I)
 
 
+REQUEST_LIMIT = 20
+DROPPED = ("(this result was dropped to keep the conversation inside the model's context; call the tool again "
+           "if you still need it)")
+LAST_CALLS = ("You have almost used up your lookups. Give the answer now from the rows you found, or set answerable "
+              "to false if they do not contain it.")
+
+
+def _size(messages) -> int:
+    """About how many tokens the conversation takes. Each request stores the instructions, but only the
+    latest ones are sent, so they count once."""
+    text = sum(len(to_json(m.parts)) for m in messages)
+    last = next((m for m in reversed(messages) if isinstance(m, ModelRequest)), None)
+    return int((text + len(getattr(last, "instructions", None) or "")) / guard.CHARS_PER_TOKEN)
+
+
+def _cut(text: str, keep: int) -> str:
+    return text if len(text) <= keep else text[:keep] + " ...(cut to fit the context; narrow the search)"
+
+
+def fit(messages: list, budget: int) -> tuple[list, int]:
+    """The conversation, made to fit budget tokens, and how many parts were shrunk. Older tool results go
+    first, then long text and tool arguments in older answers; the latest tool results are cut last."""
+    msgs, shrunk = list(messages), 0
+    if _size(msgs) <= budget:
+        return msgs, 0
+    for i, m in enumerate(msgs[:-1]):  # oldest first
+        parts = []
+        for p in m.parts:
+            if isinstance(p, ToolReturnPart) and p.content != DROPPED and len(str(p.content)) > 200:
+                p, shrunk = replace(p, content=DROPPED), shrunk + 1
+            elif isinstance(p, RetryPromptPart) and len(str(p.content)) > 600:
+                p, shrunk = replace(p, content=_cut(str(p.content), 600)), shrunk + 1
+            elif isinstance(p, TextPart) and len(p.content) > 600:
+                p, shrunk = replace(p, content=_cut(p.content, 600)), shrunk + 1
+            elif isinstance(p, ToolCallPart) and len(p.args_as_json_str()) > 600:
+                p, shrunk = replace(p, args={}), shrunk + 1
+            parts.append(p)
+        msgs[i] = replace(m, parts=parts)
+        if _size(msgs) <= budget:
+            return msgs, shrunk
+    last = msgs[-1]  # still too long: cut each of the latest tool results to a share of what is left
+    returns = [p for p in last.parts if isinstance(p, ToolReturnPart)]
+    if returns:
+        room = max(200, int((budget - _size(msgs[:-1])) * guard.CHARS_PER_TOKEN * 0.8 / len(returns)))
+        parts = []
+        for p in last.parts:
+            if isinstance(p, ToolReturnPart):
+                text = p.content if isinstance(p.content, str) else json.dumps(p.content, default=str)
+                if len(text) > room:
+                    p, shrunk = replace(p, content=_cut(text, room)), shrunk + 1
+            parts.append(p)
+        msgs[-1] = replace(last, parts=parts)
+    return msgs, shrunk
+
+
+class Budgeted(WrapperModel):
+    """Keeps every request inside the context. A server sent a longer prompt either refuses it or, like Ollama,
+    cuts its middle without a word, so the size is checked before each request. Near the request limit it also
+    asks the model for its answer, so a search that finds nothing ends in an answer and not an error."""
+
+    def __init__(self, wrapped, context: int, request_limit: int = REQUEST_LIMIT, verbose: bool = False):
+        super().__init__(wrapped)
+        self.budget = int(context * guard.SHARE) - 3000  # room for the instructions and the tool definitions
+        self.request_limit = request_limit
+        self.verbose = verbose
+
+    async def request(self, messages, model_settings, model_request_parameters):
+        messages, shrunk = fit(messages, self.budget)
+        if shrunk and self.verbose:
+            print(f"  [fit] shrank {shrunk} older parts to stay under {self.budget} tokens", file=sys.stderr, flush=True)
+        n = sum(1 for m in messages if isinstance(m, ModelResponse)) + 1
+        if n >= self.request_limit - 2 and messages and isinstance(messages[-1], ModelRequest):
+            messages[-1] = replace(messages[-1], parts=[*messages[-1].parts, UserPromptPart(LAST_CALLS)])
+        return await super().request(messages, model_settings, model_request_parameters)
+
+
 class Logged(WrapperModel):
     """The model, printing each request it is sent and how long the answer took, for ask --verbose."""
 
@@ -202,9 +284,11 @@ class Logged(WrapperModel):
 
 
 def make_agent(model, settings: dict | None = None, retries: int = 3, verbose: bool = False,
-               timeout: float = 120) -> Agent[KdbTools, Answer]:
-    # A request with no answer after timeout seconds fails and is tried again, instead of waiting forever.
-    settings = {"timeout": timeout, **(settings or {})}
+               timeout: float = 120, context: int = 32768) -> Agent[KdbTools, Answer]:
+    # A request with no answer after timeout seconds fails and is tried again, instead of waiting forever. An
+    # answer is a short list of claims, so max_tokens stops a model that repeats itself from filling the context.
+    settings = {"timeout": timeout, "max_tokens": int(os.environ.get("KDB_ASK_MAX_TOKENS", "6000")), **(settings or {})}
+    model = Budgeted(model, context, REQUEST_LIMIT, verbose)
     agent = Agent(Logged(model) if verbose else model, deps_type=KdbTools, output_type=Answer,
                   instructions=INSTRUCTIONS, retries=retries, model_settings=settings)
 
@@ -357,7 +441,8 @@ def make_agent(model, settings: dict | None = None, retries: int = 3, verbose: b
     return agent
 
 
-def run(agent: Agent[KdbTools, Answer], ctx: Context, question: str, attempts: int = 3, request_limit: int = 20):
+def run(agent: Agent[KdbTools, Answer], ctx: Context, question: str, attempts: int = 3,
+        request_limit: int = REQUEST_LIMIT):
     """The whole run: its output, usage and messages, for the history. A dropped connection or a busy server is
     tried again after a short wait; an error that waiting cannot fix, such as a wrong API key, is not."""
     wait = 5

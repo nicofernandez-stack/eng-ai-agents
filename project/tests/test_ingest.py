@@ -722,3 +722,42 @@ def test_numbers_off_a_figure_or_above_100_are_not_results():
     count = ingest._result_row(r.model_copy(update={"value": "376"}), Cell(4, "376", [0, 0, 1, 1]), terms,
                                "Table 7: LIBERO Spatial tasks.")
     assert "between 0 and 100" in count
+
+
+def test_every_ask_request_fits_the_context_and_the_last_ones_ask_for_the_answer(project):
+    from kdbagent import ask
+    from kdb_tools import guard
+
+    ctx, pdf = project
+    ingest.ingest(ctx, pdf, ingest.make_agent(scripted(facts(pdf))[0]), context=32768)
+    sizes, prompts = [], []
+
+    def respond(messages, info):  # a model that keeps running big queries, each a little different
+        sizes.append(ask._size(messages))
+        prompts.extend(p.content for m in messages for p in m.parts if type(p).__name__ == "UserPromptPart")
+        n = len(sizes)
+        if n < 19:
+            return ModelResponse(parts=[ToolCallPart("sql", {"query": f"SELECT *, {n} AS n FROM results, papers, "
+                                                              "models, range(300)"})])
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"answerable": False, "note": "none"})])
+
+    agent = ask.make_agent(FunctionModel(respond), context=16384)
+    out = ask.run(agent, ctx, "What does RT-2 get on CALVIN?").output
+    budget = int(16384 * guard.SHARE) - 3000
+    assert out.answerable is False and max(sizes) <= budget
+    assert ask.LAST_CALLS in prompts
+
+
+def test_fit_drops_older_tool_results_first():
+    from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
+    from kdbagent import ask
+
+    big = {"rows": ["x" * 400] * 50}
+    msgs = [ModelRequest(parts=[UserPromptPart("q")])]
+    for i in range(6):
+        msgs.append(ModelResponse(parts=[ToolCallPart("sql", {"query": str(i)}, tool_call_id=f"c{i}")]))
+        msgs.append(ModelRequest(parts=[ToolReturnPart("sql", big, tool_call_id=f"c{i}")]))
+    fitted, shrunk = ask.fit(msgs, 8000)
+    assert shrunk and ask._size(fitted) <= 8000
+    assert fitted[-1].parts[0].content == big  # the latest result is kept whole when the older ones make room
+    assert fitted[2].parts[0].content == ask.DROPPED

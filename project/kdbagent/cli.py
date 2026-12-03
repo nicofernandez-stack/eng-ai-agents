@@ -14,7 +14,7 @@ import duckdb
 from kdb_tools import config, guard
 from kdb_tools.actions import Failed
 from kdb_tools.export import ExportError
-from pydantic_ai.exceptions import AgentRunError
+from pydantic_ai.exceptions import AgentRunError, UsageLimitExceeded
 
 from . import answers, ask, ingest
 from .export import export
@@ -102,6 +102,10 @@ def main(argv: list[str] | None = None) -> int:
             raise
         print(f"kdb {name}: there is no {toml}; copy kdb.toml.example to kdb.toml", file=sys.stderr)
         return 1
+    except UsageLimitExceeded:
+        print(f"kdb {name}: the model looked things up {ask.REQUEST_LIMIT} times without giving an answer; "
+              "nothing was recorded. Ask again, more narrowly.", file=sys.stderr)
+        return 1
     except AgentRunError as e:  # the model gave up, ran out of retries or hit a usage limit
         print(f"kdb {name}: the model run failed: {e}", file=sys.stderr)
         return 1
@@ -140,7 +144,8 @@ def _ask(toml: Path, root: Path, args) -> int:
     ctx = KL.open_context(toml, root, model=cfg.model)
     project = toml.absolute().parent
     try:
-        agent = ask.make_agent(config.model_from(cfg), config.settings_from(cfg), verbose=args.verbose)
+        agent = ask.make_agent(config.model_from(cfg), config.settings_from(cfg), verbose=args.verbose,
+                               context=cfg.context)
         run = ask.run(agent, ctx, args.question)
         out = run.output
         cites = ask.citations(ctx, out)
