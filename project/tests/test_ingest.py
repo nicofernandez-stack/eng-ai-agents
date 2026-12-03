@@ -761,3 +761,22 @@ def test_fit_drops_older_tool_results_first():
     assert shrunk and ask._size(fitted) <= 8000
     assert fitted[-1].parts[0].content == big  # the latest result is kept whole when the older ones make room
     assert fitted[2].parts[0].content == ask.DROPPED
+
+
+def test_a_garbled_tool_call_is_sent_back_short_and_results_has_no_limit_to_garble(project):
+    from kdbagent import ask
+
+    ctx, _ = project
+    seen = []
+
+    def respond(messages, info):
+        seen.append(ask._size(messages))
+        if len(seen) == 1:  # Gemma once wrote a limit thousands of digits long
+            return ModelResponse(parts=[ToolCallPart("results", '{"benchmark": null, "limit": 1' + "0" * 20000)])
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"answerable": False})])
+
+    agent = ask.make_agent(FunctionModel(respond))
+    ask.run(agent, ctx, "q")
+    assert seen[1] < 2000  # the garbled call is cut in the history, and the retry prompt that quotes it too
+    tool = next(ts.tools["results"] for ts in agent.toolsets if "results" in getattr(ts, "tools", {}))
+    assert "limit" not in tool.function_schema.json_schema["properties"]

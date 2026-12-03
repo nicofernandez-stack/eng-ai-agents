@@ -243,6 +243,19 @@ def fit(messages: list, budget: int) -> tuple[list, int]:
     return msgs, shrunk
 
 
+def _tidy(m):
+    """A message without the long garble a model sometimes writes. A tool call can carry a number thousands of
+    digits long; its retry prompt quotes it in full; both would be sent again on every request."""
+    def short(p):
+        if isinstance(p, RetryPromptPart) and len(str(p.content)) > 1500:
+            return replace(p, content=_cut(str(p.content), 1500))
+        if isinstance(p, ToolCallPart) and len(str(p.args)) > 2000:
+            return replace(p, args={})
+        return p
+    parts = [short(p) for p in m.parts]
+    return m if all(a is b for a, b in zip(parts, m.parts)) else replace(m, parts=parts)
+
+
 class Budgeted(WrapperModel):
     """Keeps every request inside the context. A server sent a longer prompt either refuses it or, like Ollama,
     cuts its middle without a word, so the size is checked before each request. Near the request limit it also
@@ -255,6 +268,7 @@ class Budgeted(WrapperModel):
         self.verbose = verbose
 
     async def request(self, messages, model_settings, model_request_parameters):
+        messages = [_tidy(m) for m in messages]
         messages, shrunk = fit(messages, self.budget)
         if shrunk and self.verbose:
             print(f"  [fit] shrank {shrunk} older parts to stay under {self.budget} tokens", file=sys.stderr, flush=True)
@@ -302,8 +316,7 @@ def make_agent(model, settings: dict | None = None, retries: int = 3, verbose: b
     @agent.tool
     @_retry
     def results(ctx: RunContext[KdbTools], model: str | list[str] | None = None, benchmark: str | None = None,
-                suite: str | None = None, task: str | None = None, perturbation: str | None = None,
-                limit: int = MAX_LIST) -> dict:
+                suite: str | None = None, task: str | None = None, perturbation: str | None = None) -> dict:
         """Results, filtered by model names and by condition terms. model takes one name or several, such as
         "Octo, OpenVLA", to compare them. A term includes its narrower terms, so benchmark='LIBERO' finds every
         LIBERO suite. Each row gives the paper that reported it. When a model or term is not in the kDB, the
@@ -342,7 +355,7 @@ def make_agent(model, settings: dict | None = None, retries: int = 3, verbose: b
                          "perturbation": _label(terms, r["perturbation"]), "value": r["value"],
                          "metric": r["metric"], "trials": r["trials"], "row": r["title"],
                          "paper": r["iri"].split("/results/")[-1].split("/")[0]})
-        out = _capped([{k: v for k, v in r.items() if v is not None} for r in rows], max(1, min(limit, 100)))
+        out = _capped([{k: v for k, v in r.items() if v is not None} for r in rows], MAX_LIST)
         if missing:
             out["note"] = "; ".join(missing) + (". " + out["note"] if "note" in out else "")
         return out
